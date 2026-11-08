@@ -284,12 +284,84 @@ def test_user_name_reaches_every_client_that_can_send_it():
     assert zed["custom_headers"] == {"X-LLM-Router-User": encoded}
     omp = clients.oh_my_pi(s)["providers"]["glm53"]
     assert omp["headers"] == {"X-LLM-Router-User": encoded}
+    [cont] = clients.continue_config(s)["models"]
+    assert cont["requestOptions"]["headers"] == {"X-LLM-Router-User": encoded}
 
 
 def test_oh_my_pi_never_gets_a_header_it_would_run_as_a_command():
     # omp runs a header value starting with "!" as a shell command.
     s = setup(query=b"user=%21rm%20-rf")
     assert clients.oh_my_pi(s)["providers"]["glm53"]["headers"] == {"X-LLM-Router-User": "%21rm -rf"}
+
+
+def test_continue_config_yaml():
+    config = clients.continue_config(setup())
+    assert config == {
+        "name": "GLM-5.3 Flash EXL3 (Sparks)",
+        "version": "1.0.0",
+        "schema": "v1",
+        "models": [{
+            "name": "GLM-5.3 Flash EXL3",
+            "provider": "openai",
+            "model": GLM,
+            "apiBase": "http://10.0.0.1:8888/v1",
+            "apiKey": "unused",
+            "roles": ["chat", "edit", "apply"],
+            "capabilities": ["tool_use"],
+            "defaultCompletionOptions": {"contextLength": 200000, "maxTokens": 32768},
+            "requestOptions": {
+                # Milliseconds, as the OpenAI SDK it chats through reads it:
+                # queue_timeout_s + first_byte_s, past the SDK's 600s.
+                "timeout": 900000,
+                "extraBodyProperties": {
+                    "reasoning_effort": "high",
+                    "chat_template_kwargs": {"clear_thinking": True},
+                },
+            },
+        }],
+    }
+    text = clients.CLIENTS["continue"].render(setup())
+    assert yaml.safe_load(text) == config
+
+
+def test_continue_offers_each_effort_as_a_model():
+    s = roles_setup()
+    models = clients.continue_config(s)["models"]
+    names = [m["name"] for m in models]
+    # The default role first, since Continue starts on the first model listed;
+    # role efforts become entries too.
+    assert names == ["Coder", "Coder (high)", "Thinker", "Thinker (max)", "Mini", "Eyes"]
+    by_name = {m["name"]: m for m in models}
+    assert by_name["Coder (high)"]["model"] == "coder"
+    assert by_name["Coder (high)"]["requestOptions"]["extraBodyProperties"] == {"reasoning_effort": "high"}
+    assert by_name["Eyes"]["capabilities"] == ["tool_use", "image_input"]
+    assert "maxTokens" not in by_name["Mini"]["defaultCompletionOptions"]
+    # Entries share nothing, so the YAML has no aliases in it.
+    assert "&id" not in clients.CLIENTS["continue"].render(s)
+    notes = " ".join(clients.CLIENTS["continue"].notes(s))
+    assert "Coder (high)" in notes and "no setting for the small" in notes
+
+
+def test_continue_starts_on_the_default_role_and_its_effort():
+    text = ROLES_CONFIG.replace("    default: coder", "    default: {model: thinker, effort: max}")
+    models = clients.continue_config(setup(text, discovered={}))["models"]
+    assert models[0]["name"] == "Thinker (max)"
+    assert [m["name"] for m in models].count("Thinker (max)") == 1
+
+
+def test_continue_names_are_unique_and_tools_are_not_guessed():
+    text = ROLES_CONFIG.replace("mini: {name: Mini,", "mini: {name: Coder, tool_call: false,")
+    models = clients.continue_config(setup(text, discovered={}))["models"]
+    mini = next(m for m in models if m["model"] == "mini")
+    assert mini["name"] == "mini"
+    # An empty list rather than none, or Continue guesses from the model id.
+    assert mini["capabilities"] == []
+
+
+def test_continue_leaves_its_timeout_alone_when_the_router_waits_less():
+    text = GLM_CONFIG + "routing: {queue_timeout_s: 100}\ntimeouts: {first_byte_s: 200}\n"
+    [model] = clients.continue_config(setup(text))["models"]
+    assert "timeout" not in model["requestOptions"]
 
 
 @pytest.mark.parametrize("query", [b"user=a%0Ab", b"model=nope", b"user=" + b"x" * 65])
@@ -575,7 +647,7 @@ async def test_endpoints():
     async with serving(ENDPOINT_CONFIG) as (client, _router):
         index = (await client.get("/clients", params={"user": "dana"})).json()
         assert [c["id"] for c in index["clients"]] == ["opencode", "claude-code", "qwen-code", "zed",
-                                                    "oh-my-pi"]
+                                                    "oh-my-pi", "continue"]
         assert index["models"][0]["context"] == 16384
         # queue_timeout_s + first_byte_s (300s + 600s), and first_byte_s.
         assert index["timeouts"] == {"header_wait_ms": 900_000, "idle_ms": 600_000}
@@ -592,6 +664,9 @@ async def test_endpoints():
         omp = await client.get("/clients/oh-my-pi")
         assert omp.headers["content-type"].startswith("application/yaml")
         assert yaml.safe_load(omp.text)["providers"]["llm-router"]["models"][0]["id"] == "m"
+        cont = await client.get("/clients/continue")
+        assert cont.headers["content-type"].startswith("application/yaml")
+        assert yaml.safe_load(cont.text)["models"][0]["model"] == "m"
         shell = await client.get("/clients/claude-code", params={"format": "shell"})
         assert shell.text.startswith("export ANTHROPIC_BASE_URL=")
         assert (await client.get("/clients/nope")).status_code == 404

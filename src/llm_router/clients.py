@@ -11,11 +11,13 @@ The formats follow each client's own documentation, checked September 2026:
 opencode (opencode.json, and its /.well-known/opencode remote config), Claude
 Code (settings.json `env`), Qwen Code (settings.json `modelProviders`), Zed
 (settings.json `language_models.openai_compatible`) and Oh My Pi (models.yml
-`providers`, checked against its source as well).
+`providers`, checked against its source as well). Continue (config.yaml `models`)
+was checked against its source in November 2026.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import shlex
@@ -800,6 +802,126 @@ def _omp_notes(setup: Setup) -> list[str]:
     return notes
 
 
+# ----------------------------------------------------------------- Continue
+
+
+# What the OpenAI SDK Continue chats through waits for response headers by
+# default, before it gives up and retries -- which puts a queued request at the
+# back of the router's queue.
+CONTINUE_DEFAULT_TIMEOUT_MS = 600_000
+# Every model is offered for these. The rest of Continue's roles are
+# autocomplete, embed and rerank, which want models of their own kinds;
+# summarize is unused, and subagent is for its CLI.
+CONTINUE_ROLES = ["chat", "edit", "apply"]
+
+
+def _continue_entries(setup: Setup) -> list[tuple[Model, str | None]]:
+    """(model, effort) pairs, one per entry in Continue's model list.
+
+    Continue has no setting for reasoning effort, so each effort a model can be
+    switched to is an entry of its own. None is the model as configured. The
+    default role comes first: with nothing chosen yet, Continue picks the first
+    model listed for each role.
+    """
+    entries: list[tuple[Model, str | None]] = []
+    for m in setup.models:
+        entries.append((m, None))
+        entries += [(m, e) for e in m.efforts if e != m.effort]
+    default = setup.roles["default"]
+    effort = default.effort if default.effort != default.model.effort else None
+    first = (default.model, effort)
+    return [first] + [e for e in entries if e != first]
+
+
+def continue_config(setup: Setup) -> dict[str, Any]:
+    request_options: dict[str, Any] = {}
+    if setup.header_wait_ms > CONTINUE_DEFAULT_TIMEOUT_MS:
+        # Read twice, in two units. The OpenAI SDK takes it as milliseconds to
+        # wait for response headers, which is what this is for. Continue's own
+        # HTTP agent takes it as seconds of socket idle, and so ends up a
+        # thousand times longer than the router waits, which costs nothing:
+        # the router gives up first. In seconds the SDK would give up at once.
+        request_options["timeout"] = setup.header_wait_ms
+    if setup.user_header:
+        request_options["headers"] = {USER_HEADER: setup.user_header}
+
+    models = []
+    names: set[str] = set()
+    for m, effort in _continue_entries(setup):
+        # The name is how Continue tells models apart, and remembers which one
+        # is selected, so it has to be unique.
+        name = m.name if effort is None else f"{m.name} ({effort})"
+        if name in names:
+            name = m.id if effort is None else f"{m.id} ({effort})"
+        names.add(name)
+        entry: dict[str, Any] = {
+            "name": name,
+            "provider": "openai",
+            "model": m.id,
+            "apiBase": setup.openai_url,
+            "apiKey": setup.api_key,
+            "roles": CONTINUE_ROLES,
+            # Given, even empty, so Continue doesn't guess from the model id.
+            "capabilities": (["tool_use"] if m.tool_call else []) + (
+                ["image_input"] if m.images else []),
+        }
+        completion: dict[str, Any] = {}
+        if m.context is not None:
+            completion["contextLength"] = m.context
+        if m.max_output is not None:
+            # Otherwise it asks for 4096.
+            completion["maxTokens"] = m.max_output
+        if completion:
+            entry["defaultCompletionOptions"] = completion
+        options = dict(request_options)
+        extra = dict(m.request_params)
+        if effort is not None:
+            extra["reasoning_effort"] = effort
+        if extra:
+            # Merged into every request body.
+            options["extraBodyProperties"] = extra
+        if options:
+            entry["requestOptions"] = options
+        # Nothing shared between entries, or the YAML would have &id001 aliases.
+        models.append(copy.deepcopy(entry))
+    return {
+        "name": setup.provider_name,
+        "version": "1.0.0",
+        "schema": "v1",
+        "models": models,
+    }
+
+
+def _continue_notes(setup: Setup) -> list[str]:
+    notes = []
+    variant = next(((m, e) for m, e in _continue_entries(setup) if e is not None), None)
+    if variant:
+        notes.append(
+            "Continue has no setting for reasoning effort, so each effort is a model of its "
+            f"own in the model picker, such as {variant[0].name} ({variant[1]})."
+        )
+    if any(m.context is None for m in setup.models):
+        notes.append(
+            "Without a context window Continue assumes a small one and trims the "
+            "conversation to fit; set context_length where it's missing."
+        )
+    notes += _unplaced(setup, "Continue", ("small", "thinking", "plan", "subagent", "vision",
+                                           "compaction"), per_role_effort=True)
+    notes.append(
+        "Autocomplete is left unset: it wants a model trained to fill in the middle, which "
+        "none of the router's roles names."
+    )
+    return notes
+
+
+def _continue_steps(setup: Setup, url: str) -> list[dict[str, str]]:
+    return [
+        {"text": "Save it as ~/.continue/config.yaml if you have none; otherwise add its "
+                 "models to yours. Continue reloads it when it changes.",
+         "command": f"curl -s --create-dirs '{url}' -o ~/.continue/config.yaml"},
+    ]
+
+
 # ------------------------------------------------------------------ registry
 
 
@@ -899,6 +1021,9 @@ CLIENTS: dict[str, Client] = {
                lambda s: _json(zed(s)), _zed_steps, _zed_notes),
         Client("oh-my-pi", "Oh My Pi", "~/.omp/agent/models.yml", "models.yml",
                lambda s: _yaml(oh_my_pi(s)), _omp_steps, _omp_notes,
+               media_type="application/yaml; charset=utf-8"),
+        Client("continue", "Continue", "~/.continue/config.yaml", "config.yaml",
+               lambda s: _yaml(continue_config(s)), _continue_steps, _continue_notes,
                media_type="application/yaml; charset=utf-8"),
     )
 }

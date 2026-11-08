@@ -20,7 +20,7 @@ model.
 | `POST /v1/messages/count_tokens` | Claude Code token accounting |
 | `GET /v1/models`, `GET /health`, `GET /stats` | discovery, liveness, telemetry |
 | `GET /dashboard`, `GET /sessions` | who is using it, and what is stuck — see [the web dashboard](#sessions-and-users-the-web-dashboard) |
-| `GET /connect`, `GET /clients/<name>` | ready-made configs for opencode, Claude Code, Qwen Code, Zed and Oh My Pi — see [connecting coding agents](#connecting-coding-agents) |
+| `GET /connect`, `GET /clients/<name>` | ready-made configs for opencode, Claude Code, Qwen Code, Zed, Oh My Pi and Continue — see [connecting coding agents](#connecting-coding-agents) |
 
 | `kind` | Liveness | Load telemetry | Context from | Capacity should match |
 |---|---|---|---|---|
@@ -85,7 +85,7 @@ However it is started, it serves two pages of its own, no flags needed:
 
 | Page | |
 |---|---|
-| [`/connect`](#connecting-coding-agents) | ready-made configs for opencode, Claude Code, Qwen Code, Zed and Oh My Pi |
+| [`/connect`](#connecting-coding-agents) | ready-made configs for opencode, Claude Code, Qwen Code, Zed, Oh My Pi and Continue |
 | [`/dashboard`](#sessions-and-users-the-web-dashboard) | who is using it, what each of their sessions is doing, and what is stuck |
 
 Point a client at it:
@@ -287,7 +287,7 @@ models:
 ## Connecting coding agents
 
 Open `http://<router>:8080/connect`. It has a ready-made config for **opencode**, **Claude Code**,
-**Qwen Code**, **Zed** and **Oh My Pi**, with where it goes and how to install it, generated from the router's own
+**Qwen Code**, **Zed**, **Oh My Pi** and **Continue**, with where it goes and how to install it, generated from the router's own
 config. Each client is told the model ids, the context and output each model takes, the request
 fields a model wants, and timeouts long enough for the router's queue. Type your name in and each
 config also carries the header the [session dashboard](#sessions-and-users-the-web-dashboard) shows
@@ -296,7 +296,7 @@ you by.
 The same configs are plain files, for scripts:
 
 ```bash
-curl -s http://router:8080/clients/opencode          # also claude-code, qwen-code, zed, oh-my-pi
+curl -s http://router:8080/clients/opencode          # also claude-code, qwen-code, zed, oh-my-pi, continue
 curl -s 'http://router:8080/clients/claude-code?user=alice&model=glm-air'
 curl -s 'http://router:8080/clients/claude-code?format=shell'   # export lines instead of JSON
 curl -s http://router:8080/clients                   # all of them, with install steps, as JSON
@@ -434,6 +434,15 @@ turned up more than the documentation did:
   `~/.omp/agent/config.yml`. They include `slow` and `plan` even when those only follow the
   default: omp's own fallback for an unset role is a list of cloud models, which it would use first
   whenever one of them is logged in.
+- **Continue** (the VS Code extension) gets a `~/.continue/config.yaml`,
+  checked against its source rather than by running it. It has no setting for reasoning effort,
+  so each effort a model can be switched to, role efforts included, is a model of its own in the
+  picker (`Coder (high)`), sending that `reasoning_effort` with the model's other
+  `request_params` as `extraBodyProperties`. It has no roles beyond chat, edit and apply, so the
+  `default` role is simply listed first, which is where Continue starts. Its OpenAI SDK reads
+  `requestOptions.timeout` as milliseconds to wait for response headers, 600s by default, after
+  which it retries and the request goes to the back of the router's queue, so it is given the
+  router's longer wait. Autocomplete is left unset: it wants a fill-in-the-middle model.
 
 ## Claude Code
 
