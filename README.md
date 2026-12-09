@@ -780,13 +780,20 @@ For each request: derive the session key → look up the pinned backend → then
 1. Pinned host has a free slot → **use it**.
 2. Pinned host is busy → wait up to `affinity_wait_ms` for it. A short wait usually beats
    re-prefilling the whole conversation on a cold host.
-3. Window expired (or no pin) → **least-loaded** healthy backend by fraction of capacity used, so a
+3. Window expired (or no pin) → the highest-`priority` healthy backend with a free slot, and among
+   those the **least-loaded** by fraction of capacity used, so a
    4-slot host takes proportionally more than a 2-slot one. Ties among equally idle backends rotate
    (least-recently-assigned wins) rather than resolving to a fixed order — chat traffic is often
    sequential, so *every* backend is idle when each new conversation starts, and a fixed tie-break
    would send them all to the same host and pin them there while the rest stayed cold. Re-pin the
    session there.
 4. Nothing free anywhere → stay queued until `queue_timeout_s`, then 503.
+
+`priority` (default 0, higher wins) is for backends that serve the same model at different speeds,
+such as one running speculative decoding and one that can't. The fast one fills first, and the slow
+one takes only what the fast one has no room for. A session already pinned to the slow one stays
+there while it has a free slot, because its prompt cache is there and re-prefilling a long
+conversation on the fast host usually costs more than the faster decoding saves.
 
 Queueing and outage are treated differently. A *busy* pool is normal backpressure, so requests wait
 up to `queue_timeout_s` (default 5 minutes). A pool where nothing is **up** is not worth waiting for,

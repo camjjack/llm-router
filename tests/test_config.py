@@ -35,6 +35,15 @@ def test_valid_config(tmp_path):
     assert config.backends[0].load_path is None
 
 
+def test_priority_defaults_to_zero(tmp_path):
+    config = load_config(write(tmp_path, """
+backends:
+  - {name: fast, url: "http://h1", capacity: 1, models: [m], priority: 10}
+  - {name: slow, url: "http://h2", capacity: 1, models: [m]}
+"""))
+    assert [b.priority for b in config.backends] == [10, 0]
+
+
 def test_env_var_expansion(tmp_path, monkeypatch):
     monkeypatch.setenv("MY_KEY", "secret-value")
     config = load_config(write(tmp_path, """
@@ -61,6 +70,8 @@ backends:
             "  - {name: a, url: h2, capacity: 1, models: [m]}",
             "duplicate backend name",
         ),
+        ("backends:\n  - {name: a, url: h, capacity: 1, models: [m], priority: high}", "priority must be"),
+        ("backends:\n  - {name: a, url: h, capacity: 1, models: [m], priority: true}", "priority must be"),
         (
             "routing: {affinity_wait_msec: 5}\nbackends:\n"
             "  - {name: a, url: h, capacity: 1, models: [m]}",

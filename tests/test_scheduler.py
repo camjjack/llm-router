@@ -310,6 +310,75 @@ async def test_least_loaded_uses_capacity_fraction():
         await scheduler.stop()
 
 
+def make_prioritised(*priorities: int, capacity: int = 2) -> Scheduler:
+    return Scheduler(
+        tuple(
+            BackendConfig(
+                name=f"b{i}", url=f"http://host{i}", capacity=capacity,
+                models=(MODEL,), priority=p,
+            )
+            for i, p in enumerate(priorities)
+        ),
+        HealthConfig(),
+    )
+
+
+async def test_higher_priority_fills_first():
+    """A faster host for the same model takes work until it is full, then the rest."""
+    scheduler = make_prioritised(0, 10)
+    await scheduler.start()
+    try:
+        leases = [await scheduler.acquire(MODEL) for _ in range(4)]
+        assert [lease.name for lease in leases] == ["b1", "b1", "b0", "b0"]
+        # A slot freeing on the fast host goes back to the fast host.
+        leases[0].release()
+        leases[2].release()
+        again = await scheduler.acquire(MODEL)
+        assert again.name == "b1"
+        for lease in (again, leases[1], leases[3]):
+            lease.release()
+    finally:
+        await scheduler.stop()
+
+
+async def test_unavailable_high_priority_falls_back():
+    scheduler = make_prioritised(0, 10)
+    await scheduler.start()
+    try:
+        scheduler.set_healthy("b1", False)
+        lease = await scheduler.acquire(MODEL)
+        assert lease.name == "b0"
+        lease.release()
+    finally:
+        await scheduler.stop()
+
+
+async def test_pin_beats_priority():
+    """A session pinned to the slower host keeps its prompt cache there."""
+    scheduler = make_prioritised(0, 10)
+    await scheduler.start()
+    try:
+        lease = await scheduler.acquire(MODEL, preferred="b0")
+        assert lease.name == "b0"
+        assert lease.affinity_honored is True
+        lease.release()
+    finally:
+        await scheduler.stop()
+
+
+async def test_equal_priority_still_rotates():
+    scheduler = make_prioritised(5, 5, 0)
+    await scheduler.start()
+    try:
+        first = await scheduler.acquire(MODEL)
+        first.release()
+        second = await scheduler.acquire(MODEL)
+        second.release()
+        assert {first.name, second.name} == {"b0", "b1"}
+    finally:
+        await scheduler.stop()
+
+
 async def test_all_backends_down_fails_fast():
     """Queueing is right when hosts are busy, wrong when none are up."""
     scheduler = make_scheduler(2, 2)

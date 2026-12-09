@@ -49,6 +49,10 @@ class BackendConfig:
     api_key: str | None = None
     # Extra headers merged into every upstream request.
     headers: dict[str, str] = field(default_factory=dict)
+    # Higher is preferred. New work goes to the highest-priority backend with a
+    # free slot, so a faster host for the same model (speculative decoding, a
+    # bigger GPU) fills first and the others take only what it can't.
+    priority: int = 0
 
     @property
     def probe_path(self) -> str:
@@ -340,6 +344,10 @@ def _parse_backend(raw: Any, index: int) -> BackendConfig:
     if not isinstance(headers, dict):
         raise ConfigError(f"backend '{name}': headers must be a mapping")
 
+    priority = raw.get("priority", 0)
+    if not isinstance(priority, int) or isinstance(priority, bool):
+        raise ConfigError(f"backend '{name}': priority must be an integer")
+
     return BackendConfig(
         name=name,
         url=str(raw["url"]).rstrip("/"),
@@ -351,6 +359,7 @@ def _parse_backend(raw: Any, index: int) -> BackendConfig:
         context_length=context_length,
         api_key=(str(raw["api_key"]) if raw.get("api_key") else None),
         headers={str(k): str(v) for k, v in headers.items()},
+        priority=priority,
     )
 
 

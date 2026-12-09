@@ -112,6 +112,11 @@ backends:
     kind: ninfer
     capacity: 2
     models: [qwen3.6-27b]
+    # Higher is preferred (default 0). New sessions go to the highest-priority
+    # backend for the model that has a free slot, and lower ones take the
+    # overflow -- for a host that serves the same model faster, say with
+    # speculative decoding. Sessions already pinned elsewhere stay put.
+    # priority: 10
 
   # --- llama.cpp host -------------------------------------------------------
   # capacity MUST equal llama-server's -np / --parallel.

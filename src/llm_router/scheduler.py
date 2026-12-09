@@ -464,8 +464,10 @@ class Scheduler:
             if now < waiter.affinity_deadline:
                 return None
 
-        # Spill (or first placement): least loaded by fraction of capacity used, so a
-        # 4-slot host takes proportionally more work than a 2-slot one.
+        # Spill (or first placement): the highest-priority backend with a free slot,
+        # so a faster host for the same model fills before the slower ones are used.
+        # Within a priority, least loaded by fraction of capacity used, so a 4-slot
+        # host takes proportionally more work than a 2-slot one.
         #
         # Ties are broken by least-recently-assigned rather than by name. It
         # matters more than it looks: chat traffic is often sequential, so every
@@ -477,7 +479,12 @@ class Scheduler:
         free = [b for b in candidates if b.free > 0]
         if not free:
             return None
-        best = min(free, key=lambda b: (b.load, b.inflight, b.last_assigned, b.name))
+        best = min(
+            free,
+            key=lambda b: (
+                -b.config.priority, b.load, b.inflight, b.last_assigned, b.name
+            ),
+        )
         return (best, False, pinned is not None)
 
     # ----------------------------------------------------------------- release
