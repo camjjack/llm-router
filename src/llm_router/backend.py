@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -18,6 +20,58 @@ log = logging.getLogger("llm_router.backend")
 # Settings that can change what a backend's context window is. A change to any of
 # them throws away what was discovered, so the next probe looks again.
 REDISCOVER_ON = frozenset({"models", "upstream_model", "kind", "context_length"})
+
+# TensorFold's load ledger: prefill progress, queued prompt tokens, work counters.
+TENSORFOLD_LOAD_PATH = "/v1/load"
+# Weight of the newest poll in the smoothed prefill rate.
+PREFILL_RATE_WEIGHT = 0.5
+
+
+def _count(value: Any) -> int | None:
+    """A non-negative integer from a JSON payload, or None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+@dataclass
+class Prefill:
+    """A backend's prompt fill in progress, as its /v1/load reports it.
+
+    TensorFold counts what is left across every prompt it is filling, not how
+    big they were, so `seen` is the router's own count: what was left when it
+    first saw the fill, plus any prompt that joined it since. A fill already
+    under way when the router first looks starts at 0 % from there.
+    """
+
+    # Prompt tokens still to prefill; None when the engine fills prompts whole
+    # and keeps no count (`fill_unknown`).
+    left: int | None
+    seen: int | None
+    # Prompt tokens of requests queued behind it.
+    queued: int
+    # Tokens a second it has been filling at, wall clock, smoothed over polls.
+    rate: float | None
+    started: float  # monotonic time the router first saw it
+
+    def view(self, now: float) -> dict[str, Any]:
+        eta = self.left / self.rate if self.left is not None and self.rate else None
+        return {
+            "left": self.left,
+            "seen": self.seen,
+            "queued_tokens": self.queued,
+            "tokens_per_s": None if self.rate is None else round(self.rate, 1),
+            "eta_s": None if eta is None else round(eta, 1),
+            "unknown": self.left is None,
+            "for_s": round(now - self.started, 1),
+        }
+
+
+@dataclass
+class _FillCounter:
+    """The previous /v1/load poll's prefill counter, for the rate between polls."""
+
+    at: float
+    computed: int
+    filling: bool
 
 
 class Upstream:
@@ -62,6 +116,10 @@ class BackendClients:
         self.context_length: dict[str, int | None] = {
             b.name: b.context_length for b in config.backends
         }
+        # A prompt fill in progress, for backends that report one (TensorFold's
+        # /v1/load); absent while none is.
+        self.prefill: dict[str, Prefill] = {}
+        self._fill_counters: dict[str, _FillCounter] = {}
         for backend in config.backends:
             self._upstreams[backend.name] = Upstream(self._make_client(backend))
 
@@ -149,6 +207,7 @@ class BackendClients:
             self._retire(self._upstreams.pop(name))
             self.observed_busy.pop(name, None)
             self.context_length.pop(name, None)
+            self._forget_prefill(name)
 
         for name in (*diff.replaced, *diff.added):
             previous = self._upstreams.pop(name, None)
@@ -158,6 +217,7 @@ class BackendClients:
             self._upstreams[name] = Upstream(self._make_client(backend))
             self.observed_busy[name] = None
             self.context_length[name] = backend.context_length
+            self._forget_prefill(name)
 
         for name, changed in diff.updated.items():
             backend = by_name[name]
@@ -171,6 +231,7 @@ class BackendClients:
             if REDISCOVER_ON.intersection(changed):
                 self.context_length[name] = backend.context_length
                 self.observed_busy[name] = None
+                self._forget_prefill(name)
 
         # Probe now rather than at the next interval: new hosts start out down.
         self._wake.set()
@@ -264,6 +325,7 @@ class BackendClients:
             )
 
         if not healthy:
+            self._forget_prefill(backend.name)
             return
 
         # Discover on first sight, and again after a restart -- a host that just came
@@ -273,6 +335,9 @@ class BackendClients:
 
         if backend.load_path:
             await self._probe_load(backend, scheduler, timeout)
+
+        if backend.kind == "tensorfold":
+            await self._probe_prefill(backend, scheduler, timeout)
 
     async def discover_context(
         self, backend: BackendConfig, timeout: float | None = None
@@ -523,6 +588,84 @@ class BackendClients:
                 busy,
                 ours,
             )
+
+    async def _probe_prefill(
+        self, backend: BackendConfig, scheduler: Scheduler, timeout: float
+    ) -> None:
+        """TensorFold: /v1/load -> the prompt fill in progress, if any.
+
+        A long prompt fill is what makes everything else on the host slow, and from
+        outside it looks like a request that has gone quiet. /v1/load says how much
+        of it is left. A deployment without the route (it 404s) shows nothing.
+        """
+        state = scheduler.backends.get(backend.name)
+        try:
+            response = await self._get(backend, TENSORFOLD_LOAD_PATH, timeout)
+            ok = response is not None and response.status_code == 200
+            payload: Any = response.json() if ok else None
+        except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
+            payload = None
+        if scheduler.backends.get(backend.name) is not state or self._current(backend.name) != backend:
+            return  # replaced by a reload while the probe was out
+        self.note_load(backend.name, payload, time.monotonic())
+
+    def note_load(self, name: str, payload: Any, now: float) -> None:
+        """Fold one /v1/load reply into `prefill[name]`."""
+        if not isinstance(payload, dict) or payload.get("parked") is True:
+            # Unreachable, or its idle unload has closed the engine: nothing fills.
+            self._forget_prefill(name)
+            return
+
+        unknown = payload.get("fill_unknown") is True
+        left = None if unknown else _count(payload.get("filling_prompt_tokens_left"))
+        filling = unknown or bool(left)
+        current = self.prefill.get(name)
+
+        # The rate comes from the work counter, and only between two polls that
+        # both saw a fill: across the poll where one starts, the difference also
+        # holds whatever ran before it.
+        rate = current.rate if current is not None else None
+        tokens = payload.get("tokens")
+        computed = _count(tokens.get("prefill_compute")) if isinstance(tokens, dict) else None
+        previous = self._fill_counters.get(name)
+        if computed is None:
+            self._fill_counters.pop(name, None)
+        else:
+            if (
+                previous is not None and previous.filling and filling
+                and computed >= previous.computed and now > previous.at
+            ):
+                sample = (computed - previous.computed) / (now - previous.at)
+                rate = sample if rate is None else (
+                    PREFILL_RATE_WEIGHT * sample + (1 - PREFILL_RATE_WEIGHT) * rate
+                )
+            self._fill_counters[name] = _FillCounter(now, computed, filling)
+
+        if not filling:
+            self.prefill.pop(name, None)
+            return
+
+        if current is None or left is None or current.left is None or current.seen is None:
+            seen = left
+        else:
+            # A prompt that joined the fill since the last poll adds what it brought.
+            seen = current.seen + max(0, left - current.left)
+        self.prefill[name] = Prefill(
+            left=left,
+            seen=seen,
+            queued=_count(payload.get("waiting_prompt_tokens")) or 0,
+            rate=rate,
+            started=current.started if current is not None else now,
+        )
+
+    def _forget_prefill(self, name: str) -> None:
+        self.prefill.pop(name, None)
+        self._fill_counters.pop(name, None)
+
+    def prefill_view(self, name: str, now: float | None = None) -> dict[str, Any] | None:
+        """What the dashboards show of a backend's fill in progress, or None."""
+        fill = self.prefill.get(name)
+        return None if fill is None else fill.view(time.monotonic() if now is None else now)
 
     def _parse_load(self, backend: BackendConfig, payload: Any) -> int | None:
         if backend.kind == "llamacpp":

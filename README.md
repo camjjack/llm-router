@@ -29,7 +29,7 @@ model.
 | `vllm` | `/health` | `/load` † | `/v1/models` `max_model_len` | `--max-num-seqs` |
 | `sglang` | `/health` | `/v1/loads` | `/v1/models` `max_model_len` | `--max-running-requests` |
 | `lmstudio` | `/api/v0/models` ‡ | none | `/api/v0/models` `loaded_context_length` | parallel-requests setting |
-| `tensorfold` | `/health` | `/health` `requests_running` | `/tokenize` `max_model_len` § | `--parallel` |
+| `tensorfold` | `/health` | `/health` `requests_running`, `/v1/load` (prefill) | `/tokenize` `max_model_len` § | `--parallel` |
 | `openai` | `/health` | none | `/v1/models` | whatever the endpoint allows |
 
 † needs `--enable-server-load-tracking`; absent is handled gracefully.
@@ -592,6 +592,20 @@ With `kind: tensorfold` the router reads `/health`'s `streams.max` and warns if 
 and cross-checks its in-flight count against `requests_running`. TensorFold's `/v1/models` lists ids
 only, so the context comes from `/tokenize`, where the deployment has it (the dual-Spark recipe does);
 otherwise set `context_length` on the backend.
+
+It also reads `/v1/load` on every health check, for the **prompt fill in progress**. A long prompt
+holds the host while it prefills, and everything else on it crawls or waits; from outside that looks
+like requests that have gone quiet. The web dashboard shows the fill on the backend's card (tokens
+left, how far through, the fill rate and about how long to go, and what is queued behind it) and
+marks the requests on that backend still waiting for their first token as `prefilling`. Those are
+not flagged slow or stuck however long the fill takes: they are waiting on it, not lost, and the
+*Stuck* tile counts them separately. Once the fill ends, a request that is still silent is judged on
+its silence again. TensorFold
+reports what is left, not how big the prompts were, so the percentage counts from when the router
+first saw the fill. Where the engine fills each prompt in one pass and keeps no count, the card says
+it is prefilling but not how far it has got (for DeepSeek V4.1, `TF_DSV41_PREFILL_PIECES=1` fills in
+pieces between the other streams' decode steps, and counts them). The same figures are in `/stats`
+and `/sessions` as each backend's `prefill`.
 
 ```yaml
   - name: sparks-tf

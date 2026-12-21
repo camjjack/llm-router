@@ -347,6 +347,55 @@ def test_stuck_and_slow_are_measured_on_silence():
     assert user["stuck"] == 1 and user["in_flight"] == 2
 
 
+def test_a_request_waiting_on_its_backends_prefill_is_not_stuck():
+    tracker = SessionTracker(TrackingConfig(slow_after_s=0.05, stuck_after_s=0.15))
+    tracker.prefilling = lambda backend: backend == "sparks"
+    filling = begin(tracker, chat("a very long prompt"), {"x-user": "alice"})
+    filling.dispatched("sparks", 0.0)
+    elsewhere = begin(tracker, chat("a short one"), {"x-user": "alice"})
+    elsewhere.dispatched("other", 0.0)
+    queued = begin(tracker, chat("not sent yet"), {"x-user": "alice"})
+    time.sleep(0.2)
+    snap = tracker.snapshot()
+    views = {r["id"]: r for r in snap["in_flight"]}
+    assert views[filling.id]["prefilling"] is True
+    assert views[filling.id]["severity"] is None
+    # Only a request sent to the filling backend is excused.
+    assert views[elsewhere.id]["prefilling"] is False
+    assert views[elsewhere.id]["severity"] == "stuck"
+    assert views[queued.id]["severity"] == "stuck"
+    assert snap["summary"]["stuck"] == 2 and snap["summary"]["prefilling"] == 1
+    [user] = snap["users"]
+    assert user["stuck"] == 2
+    session = next(s for s in snap["sessions"] if s["n"] == filling.session.n)
+    assert session["severity"] is None
+
+
+def test_a_request_is_stuck_again_once_the_fill_has_ended_and_it_is_still_silent():
+    tracker = SessionTracker(TrackingConfig(slow_after_s=0.05, stuck_after_s=0.15))
+    filling = {"sparks"}
+    tracker.prefilling = lambda backend: backend in filling
+    request = begin(tracker, chat("a very long prompt"))
+    request.dispatched("sparks", 0.0)
+    time.sleep(0.2)
+    assert tracker.snapshot()["summary"]["stuck"] == 0
+    filling.clear()
+    [view] = tracker.snapshot()["in_flight"]
+    assert view["severity"] == "stuck" and view["prefilling"] is False
+
+
+def test_streaming_requests_are_not_excused_by_a_prefill():
+    """Bytes already came back: a later silence is its own, whatever else is filling."""
+    tracker = SessionTracker(TrackingConfig(slow_after_s=0.05, stuck_after_s=0.15))
+    tracker.prefilling = lambda backend: True
+    request = begin(tracker, chat("talking"))
+    request.dispatched("sparks", 0.0)
+    request.received(10)
+    time.sleep(0.2)
+    [view] = tracker.snapshot()["in_flight"]
+    assert view["prefilling"] is False and view["severity"] == "stuck"
+
+
 def test_users_with_something_stuck_are_listed_first():
     tracker = SessionTracker(TrackingConfig(slow_after_s=0.05, stuck_after_s=0.1))
     begin(tracker, chat("waiting"), {"x-user": "quiet"})
