@@ -34,6 +34,11 @@ HOLDING = "holding"
 PROCESSING = "processing"
 STREAMING = "streaming"
 
+# How worrying a live request is, from how long it has heard nothing back.
+SLOW = "slow"
+STUCK = "stuck"
+SEVERITY_RANK = {None: 0, SLOW: 1, STUCK: 2}
+
 # How a request ended.
 OK = "ok"
 ERROR = "error"
@@ -389,6 +394,10 @@ class SessionTracker:
         self._request_ids = itertools.count(1)
         self._session_numbers = itertools.count(1)
         self.enabled = True
+        # Whether a backend reports a prompt fill in progress. A request sent to
+        # it that has heard nothing back is waiting on that fill, not stuck, so it
+        # is not flagged. Set by the router; nothing reports fills without it.
+        self.prefilling: Callable[[str], bool] = lambda backend: False
         self.reconfigure(config)
 
     def reconfigure(self, config: TrackingConfig) -> None:
@@ -680,13 +689,12 @@ class SessionTracker:
         by_request = {v["id"]: v for v in in_flight}
 
         by_state = {QUEUED: 0, HOLDING: 0, PROCESSING: 0, STREAMING: 0}
-        slow = stuck = 0
+        slow = stuck = prefilling = 0
         for view in in_flight:
             by_state[view["state"]] += 1
-            if view["silence_s"] >= self.stuck_after_s:
-                stuck += 1
-            elif view["silence_s"] >= self.slow_after_s:
-                slow += 1
+            stuck += view["severity"] == STUCK
+            slow += view["severity"] == SLOW
+            prefilling += view["prefilling"]
 
         busy: dict[int, Session] = {}
         for tracked in self._active.values():
@@ -707,6 +715,7 @@ class SessionTracker:
                 "by_state": by_state,
                 "slow": slow,
                 "stuck": stuck,
+                "prefilling": prefilling,
                 "longest_wait_s": in_flight[0]["waiting_s"] if in_flight else None,
                 "sessions": len(self._sessions),
                 "busy_sessions": len(busy),
@@ -793,10 +802,8 @@ class SessionTracker:
             if user is None:
                 continue
             user["in_flight"] += 1
-            if view["silence_s"] >= self.stuck_after_s:
-                user["stuck"] += 1
-            elif view["silence_s"] >= self.slow_after_s:
-                user["slow"] += 1
+            user["stuck"] += view["severity"] == STUCK
+            user["slow"] += view["severity"] == SLOW
             if user["longest_wait_s"] is None or view["waiting_s"] > user["longest_wait_s"]:
                 user["longest_wait_s"] = view["waiting_s"]
 
@@ -850,6 +857,7 @@ class SessionTracker:
             "state": "idle",
             "waiting_s": None,
             "silence_s": None,
+            "severity": None,
         }
         # Slots its finished requests held, plus what it is holding right now.
         slot_s, contended_s = s.slot_s, s.contended_s
@@ -866,6 +874,8 @@ class SessionTracker:
                 view["waiting_s"] = current["waiting_s"]
             if worst is None or current["silence_s"] > worst["silence_s"]:
                 worst = current
+            if SEVERITY_RANK[current["severity"]] > SEVERITY_RANK[view["severity"]]:
+                view["severity"] = current["severity"]
         if worst is not None:
             view["state"] = worst["state"]
             view["silence_s"] = worst["silence_s"]
@@ -874,6 +884,13 @@ class SessionTracker:
         view["slot_s"] = _r(slot_s)
         view["contended_s"] = _r(contended_s)
         return view
+
+    def _severity(self, silence_s: float) -> str | None:
+        if silence_s >= self.stuck_after_s:
+            return STUCK
+        if silence_s >= self.slow_after_s:
+            return SLOW
+        return None
 
     def _request_view(self, t: Tracked, now: float) -> dict[str, Any]:
         s = t.session
@@ -910,6 +927,13 @@ class SessionTracker:
             view["waiting_s"] = _r(now - t.started_at)
             view["state_s"] = _r(now - t.state_at)
             view["silence_s"] = _r(now - heard)
+            # Nothing back yet from a backend busy filling prompts: its own, or
+            # one it is queued behind inside the engine. Slow, but not stuck.
+            view["prefilling"] = bool(
+                state == PROCESSING and t.first_byte_at is None
+                and t.backend is not None and self.prefilling(t.backend)
+            )
+            view["severity"] = None if view["prefilling"] else self._severity(now - heard)
         else:
             usage = t.usage
             view["state"] = t.outcome

@@ -149,12 +149,10 @@
         `${dur(r.contended_s)} with a queue`));
   }
 
-  function severity(silence) {
-    const t = ui.data && ui.data.thresholds;
-    if (!t || silence == null) return null;
-    if (silence >= t.stuck_s) return "stuck";
-    if (silence >= t.slow_s) return "slow";
-    return null;
+  // "slow", "stuck" or null, as the router judged it: from how long a request
+  // has heard nothing back, except while its backend is filling prompts.
+  function severity(item) {
+    return (item && item.severity) || null;
   }
 
   function severityBadge(sev) {
@@ -323,7 +321,9 @@
     $("tiles").replaceChildren(
       tile("In flight", String(s.in_flight || 0), breakdown),
       tile("Stuck", String(s.stuck || 0),
-        s.slow ? `+${s.slow} slow` : `silent ≥ ${limit((d.thresholds || {}).stuck_s)}`,
+        [s.slow ? `+${s.slow} slow` : null,
+          s.prefilling ? `${s.prefilling} waiting on a prefill` : null].filter(Boolean).join(" · ")
+          || `silent ≥ ${limit((d.thresholds || {}).stuck_s)}`,
         s.stuck ? "stuck" : s.slow ? "slow" : "", s.stuck ? "stuck" : s.slow ? "slow" : null),
       tile("Longest wait", longest ? tick(longest.waiting_s) : "—",
         longest ? `${longest.user_name} · ${STATE_LABEL[longest.state] || longest.state}` : "no requests waiting"),
@@ -367,9 +367,68 @@
         },
         el("div", { class: "track" }, bar),
         `${b.inflight} / ${b.capacity}`),
+        prefill(b),
         perf(b));
     });
     $("backends").replaceChildren(...cards);
+  }
+
+  // A long prompt fill in progress (TensorFold's /v1/load): while it runs, the
+  // rest of that host's requests crawl or wait, so say how much is left.
+  function prefill(b) {
+    const p = b.prefill;
+    if (!p || b.draining || !b.healthy) return null;
+    const queued = p.queued_tokens ? `${compact(p.queued_tokens)} queued` : null;
+    if (p.unknown) {
+      return el("div", {
+        class: "bprefill",
+        title: "This backend is filling a prompt but keeps no count of how far it has got: it fills each prompt in one pass, not in pieces",
+      },
+      el("div", { class: "prow" },
+        el("span", {}, el("strong", {}, "prefilling"), " · progress not reported"),
+        tick(p.for_s)),
+      queued ? el("div", { class: "psub" }, queued) : null);
+    }
+    const done = p.seen ? Math.max(0, Math.min(100, 100 * (1 - p.left / p.seen))) : 0;
+    const bar = el("div", { class: "fill" });
+    bar.style.width = `${done}%`;
+    const bits = [
+      p.eta_s != null ? `about ${dur(p.eta_s)} to go` : null,
+      p.tokens_per_s ? `${compact(Math.round(p.tokens_per_s))} tok/s` : null,
+      queued,
+    ].filter(Boolean);
+    return el("div", {
+      class: "bprefill",
+      title: `Prompt tokens it still has to prefill, across every prompt it is filling: ${p.left.toLocaleString()} of the ${(p.seen || 0).toLocaleString()} the router has seen since this fill began` +
+        (p.queued_tokens ? `. Requests queued behind it bring ${p.queued_tokens.toLocaleString()} more prompt tokens` : ""),
+    },
+    el("div", { class: "prow" },
+      el("span", {}, el("strong", {}, "prefill"), ` ${compact(p.left)} left`),
+      tick(p.for_s)),
+    el("div", {
+      class: "meter prefill",
+      role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(done),
+      "aria-label": `${b.name}: prefill ${Math.round(done)}% done`,
+    },
+    el("div", { class: "track" }, bar),
+    `${Math.round(done)}%`),
+    bits.length ? el("div", { class: "psub" }, ...phrases(bits)) : null);
+  }
+
+  // Each phrase kept whole, so a narrow card wraps between them, not inside one.
+  function phrases(bits) {
+    return bits.flatMap((bit, i) => [i ? " · " : null, el("span", { class: "nowrap" }, bit)]).filter(Boolean);
+  }
+
+  // A request with no tokens back yet, on a backend busy filling prompts: most
+  // likely its own prompt, or one it is stuck behind. Not stuck, just slow.
+  function prefilling(r, p) {
+    if (!r.prefilling) return null;
+    const left = !p || p.unknown ? "" : ` (${compact(p.left)} tokens left)`;
+    return el("span", {
+      class: "badge soft after",
+      title: `${r.backend} is filling prompts${left}; this request has no tokens back yet, so it is not flagged slow or stuck`,
+    }, "prefilling");
   }
 
   // The same recent averages the terminal dashboard shows.
@@ -394,8 +453,9 @@
   }
 
   function renderInflight(d) {
+    const fills = new Map((d.backends || []).filter((b) => b.prefill).map((b) => [b.name, b.prefill]));
     const rows = (d.in_flight || []).filter(mine).map((r) => {
-      const sev = severity(r.silence_s);
+      const sev = severity(r);
       const backend = r.backend
         ? r.backend
         : r.pinned ? el("span", { class: "dim", title: "pinned backend it is holding for" }, `→ ${r.pinned}`) : el("span", { class: "dim" }, "—");
@@ -411,6 +471,7 @@
         el("td", {}, r.model),
         el("td", {}, asked(r)),
         el("td", {}, backend,
+          prefilling(r, fills.get(r.backend)),
           r.blocking
             ? el("span", { class: "badge soft", title: `${r.blocking} request(s) queued for this backend` },
               `${r.blocking} waiting`)
@@ -471,8 +532,8 @@
     } else {
       // Worst first: stuck, slow, other busy by wait, then idle by recency.
       list.sort((a, b) => {
-        const sa = SESSION_ORDER[severity(a.silence_s)] ?? (a.in_flight ? 2 : 3);
-        const sb = SESSION_ORDER[severity(b.silence_s)] ?? (b.in_flight ? 2 : 3);
+        const sa = SESSION_ORDER[severity(a)] ?? (a.in_flight ? 2 : 3);
+        const sb = SESSION_ORDER[severity(b)] ?? (b.in_flight ? 2 : 3);
         if (sa !== sb) return sa - sb;
         if (a.in_flight) return (b.waiting_s || 0) - (a.waiting_s || 0);
         return a.idle_s - b.idle_s;
@@ -481,7 +542,7 @@
 
     const rows = [];
     for (const s of list) {
-      const sev = s.in_flight ? severity(s.silence_s) : null;
+      const sev = s.in_flight ? severity(s) : null;
       const open = ui.expanded.has(s.n);
       const lastRequest = { state: s.last_outcome, status: s.last_status };
       rows.push(el("tr", { class: `row ${sev || ""}`.trim() },
@@ -525,7 +586,7 @@
   function requestRows(requests) {
     return requests.map((r) => {
       const live = !(r.state in RESULT_ICON);
-      const sev = live ? severity(r.silence_s) : null;
+      const sev = live ? severity(r) : null;
       return el("tr", { class: `row ${sev || ""}`.trim() },
         el("td", { class: "num" }, live ? "now" : tick(r.ended_s, " ago")),
         el("td", {}, live ? [stateChip(r), severityBadge(sev)] : result(r)),

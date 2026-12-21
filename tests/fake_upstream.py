@@ -74,6 +74,13 @@ class FakeUpstream:
     # Requests running that some other client sent, not the router (TensorFold's
     # /health and SGLang's /v1/loads report them).
     foreign_running: int = 0
+    # TensorFold only: what its /v1/load ledger reports of prompt fills.
+    # fill_left None with fill_unknown: an engine that keeps no count.
+    load_route_available: bool = True
+    fill_left: int | None = 0
+    fill_unknown: bool = False
+    waiting_prompt_tokens: int = 0
+    prefill_computed: int = 0
 
     active: int = 0
     outstanding: int = 0
@@ -123,6 +130,7 @@ class FakeUpstream:
                 Route("/v1/models", self._models, methods=["GET"]),
                 Route("/tokenize", self._tokenize, methods=["POST"]),
                 Route("/v1/loads", self._loads, methods=["GET"]),
+                Route("/v1/load", self._tf_load, methods=["GET"]),
                 Route("/api/v0/models", self._lmstudio_models, methods=["GET"]),
                 Route("/v1/chat/completions", self._chat, methods=["POST"]),
                 Route("/v1/messages", self._messages, methods=["POST"]),
@@ -200,6 +208,22 @@ class FakeUpstream:
         if self.kind != "vllm" or not self.load_tracking:
             return JSONResponse({"error": "not found"}, status_code=404)
         return JSONResponse({"server_load": self.active})
+
+    async def _tf_load(self, request: Request) -> JSONResponse:
+        """TensorFold's load ledger, in the shape load_metrics.zig builds."""
+        if self.kind != "tensorfold" or not self.load_route_available:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        running = self.active + self.foreign_running
+        body: dict = {
+            "model": self.model, "parked": False, "lanes": self.parallel or self.max_concurrency,
+            "running": running, "waiting": 0, "waiting_prompt_tokens": self.waiting_prompt_tokens,
+            "fill_unknown": self.fill_unknown,
+            "tokens": {"prefill_compute": self.prefill_computed, "prefill_cache": 0, "decode": 0},
+            "busy_us": {"prefill": 0},
+        }
+        if self.fill_left is not None:
+            body["filling_prompt_tokens_left"] = self.fill_left
+        return JSONResponse(body)
 
     async def _loads(self, request: Request) -> JSONResponse:
         if self.kind != "sglang":

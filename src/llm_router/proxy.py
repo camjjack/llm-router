@@ -97,6 +97,8 @@ class Router:
         for backend in config.backends:
             self.stats.backend(backend.name)
         self.tracker = SessionTracker(config.tracking)
+        # A request waiting on a backend's prompt fill is not flagged as stuck.
+        self.tracker.prefilling = lambda backend: backend in self.clients.prefill
         self.scheduler.on_drained = self._on_drained
         # Models we have already complained about having mismatched contexts.
         self._context_warned: set[str] = set()
@@ -999,6 +1001,7 @@ class Router:
             entry["context_length"] = self.clients.context_length.get(name)
             entry["pinned_sessions"] = pins.get(name, 0)
             entry["observed_busy"] = self.clients.observed_busy.get(name)
+            entry["prefill"] = self.clients.prefill_view(name)
             entry["cooling_down"] = state.cooldown_until > time.monotonic()
             entry["draining"] = False
             backends.append(entry)
@@ -1055,6 +1058,9 @@ class Router:
                 # last 64 requests: TTFT from dispatch, so without queueing.
                 "avg_ttft_s": _rounded(self.stats.backend(name).avg_ttft_s, 2),
                 "avg_tokens_per_s": _rounded(self.stats.backend(name).avg_tokens_per_s, 1),
+                # A long prompt fill in progress, where the backend reports one:
+                # what holds up everything else on that host.
+                "prefill": self.clients.prefill_view(name, now),
             }
             for name, state in sched.backends.items()
         ]
