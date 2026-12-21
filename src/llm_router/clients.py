@@ -916,9 +916,11 @@ def _continue_notes(setup: Setup) -> list[str]:
 
 def _continue_steps(setup: Setup, url: str) -> list[dict[str, str]]:
     return [
-        {"text": "Save it as ~/.continue/config.yaml if you have none; otherwise add its "
-                 "models to yours. Continue reloads it when it changes.",
-         "command": f"curl -s --create-dirs '{url}' -o ~/.continue/config.yaml"},
+        {"text": "Continue makes ~/.continue/config.yaml the first time it runs. If you haven't "
+                 "changed yours, replace it (this keeps a copy of the old one); otherwise add "
+                 "its models to yours. Continue reloads it when it changes.",
+         "command": ("cp ~/.continue/config.yaml ~/.continue/config.yaml.bak 2>/dev/null\n"
+                     f"curl -s --create-dirs '{url}' -o ~/.continue/config.yaml")},
     ]
 
 

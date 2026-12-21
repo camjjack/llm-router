@@ -358,6 +358,14 @@ def test_continue_names_are_unique_and_tools_are_not_guessed():
     assert mini["capabilities"] == []
 
 
+def test_continue_install_keeps_a_copy_of_the_config_it_replaces():
+    """Continue writes a config.yaml of its own on first run, so there usually is one."""
+    [step] = clients.CLIENTS["continue"].steps(setup(), "http://router/clients/continue")
+    backup, download = step["command"].splitlines()
+    assert backup.startswith("cp ~/.continue/config.yaml ~/.continue/config.yaml.bak")
+    assert download == "curl -s --create-dirs 'http://router/clients/continue' -o ~/.continue/config.yaml"
+
+
 def test_continue_leaves_its_timeout_alone_when_the_router_waits_less():
     text = GLM_CONFIG + "routing: {queue_timeout_s: 100}\ntimeouts: {first_byte_s: 200}\n"
     [model] = clients.continue_config(setup(text))["models"]
