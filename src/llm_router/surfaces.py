@@ -1,6 +1,7 @@
-"""The two API surfaces this router serves, and everything that differs between them.
+"""The API surfaces this router serves, and everything that differs between them.
 
-Routing, capacity and affinity are identical for both. What differs is the shape
+Two are for chat (OpenAI, Anthropic) and one for decision models (/v1/systemone).
+Routing, capacity and affinity are identical for all. What differs is the shape
 of the request, the shape of an error, where the token counts live, and how deep a
 prefix has to be before it identifies a conversation. Keeping those differences
 here means the proxy itself never branches on which API it is serving.
@@ -36,12 +37,17 @@ def _int_or_none(value: Any) -> int | None:
 
 
 class Surface:
-    """Base class; see OpenAISurface and AnthropicSurface."""
+    """Base class; see OpenAISurface, AnthropicSurface and SystemOneSurface."""
 
     name: str
     path: str
     # Boundaries shallower than this never pin a session.
     min_affinity_depth: int = MIN_AFFINITY_DEPTH
+    # Serves decision models rather than chat models. Each kind of model is
+    # refused on the other kind of surface.
+    decides: bool = False
+    # Honours "stream": true. A surface that can't stream ignores the field.
+    streams: bool = True
 
     def session_keys(self, body: dict) -> list[str]:
         raise NotImplementedError
@@ -208,8 +214,45 @@ class AnthropicSurface(Surface):
         )
 
 
+class SystemOneSurface(OpenAISurface):
+    """Typed decisions, Jev-style: POST a state and a map of questions, get back
+    a probability for every option. No text is generated, so nothing streams.
+
+    kev serves /v1/systemone and two variants of it with the same body, so the
+    surface is parameterised by path. Errors keep the OpenAI envelope.
+    """
+
+    decides = True
+    streams = False
+
+    def __init__(self, path: str) -> None:
+        self.name = "systemone"
+        self.path = path
+
+    def session_keys(self, body: dict) -> list[str]:
+        # Nothing to pin: kev batches requests as they arrive and documents no
+        # prefix cache, so holding a request for a particular host buys nothing.
+        # A client can still ask for one with a session header.
+        return []
+
+    def usage_from_body(self, data: Any) -> TokenUsage | None:
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        prompt = usage.get("input_tokens")
+        if not isinstance(prompt, int) or isinstance(prompt, bool):
+            return None
+        # output_tokens is always 0: a decision is read off one forward pass.
+        return TokenUsage(prompt_tokens=prompt, completion_tokens=_int(usage.get("output_tokens")))
+
+
 OPENAI = OpenAISurface()
 ANTHROPIC = AnthropicSurface()
+SYSTEMONE = SystemOneSurface("/v1/systemone")
+# kev's variants: one Choice question asked across several option orders, and
+# each question in its own forward pass.
+SYSTEMONE_PERMUTE = SystemOneSurface("/v1/systemone/permute")
+SYSTEMONE_SEPARATE = SystemOneSurface("/v1/systemone/separate")
 
 MAX_SSE_LINE_BYTES = 1 << 20
 

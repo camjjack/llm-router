@@ -30,7 +30,16 @@ from .scheduler import (
     Scheduler,
 )
 from .stats import BackendStats, RouterStats, TokenUsage
-from .surfaces import ANTHROPIC, OPENAI, StreamTap, Surface, error_reason
+from .surfaces import (
+    ANTHROPIC,
+    OPENAI,
+    SYSTEMONE,
+    SYSTEMONE_PERMUTE,
+    SYSTEMONE_SEPARATE,
+    StreamTap,
+    Surface,
+    error_reason,
+)
 from .tracking import CANCELLED, ERROR, OK, SessionTracker, Tracked
 
 log = logging.getLogger("llm_router.proxy")
@@ -263,6 +272,28 @@ class Router:
         """
         return await self._handle(request, ANTHROPIC)
 
+    async def systemone(self, request: Request) -> Response:
+        """Typed decisions from a decision model such as kev."""
+        return await self._handle(request, SYSTEMONE)
+
+    async def systemone_permute(self, request: Request) -> Response:
+        return await self._handle(request, SYSTEMONE_PERMUTE)
+
+    async def systemone_separate(self, request: Request) -> Response:
+        return await self._handle(request, SYSTEMONE_SEPARATE)
+
+    def _wrong_surface(self, config: Config, surface: Surface, model: str) -> str | None:
+        """Why this model can't be served here, if it can't: a decision model asked
+        for chat, or a chat model asked for a decision."""
+        if config.decides(model) == surface.decides:
+            return None
+        if surface.decides:
+            return (
+                f"model '{model}' is a chat model; {surface.path} serves decision "
+                f"models (known: {', '.join(config.decision_models) or 'none'})"
+            )
+        return f"model '{model}' is a decision model; send it to /v1/systemone"
+
     def resolve_model(self, model: str) -> str:
         """Apply configured aliases, falling back to a catch-all if one is set.
 
@@ -370,9 +401,14 @@ class Router:
                 f"(known: {', '.join(config.all_models)})",
                 surfaces.MODEL_NOT_FOUND, tracked,
             )
+        if wrong := self._wrong_surface(config, surface, model):
+            tracked.note = "wrong endpoint for model"
+            return self._refuse(
+                surface, request, 404, wrong, surfaces.MODEL_NOT_FOUND, tracked
+            )
         self._note_requested(requested)
 
-        streaming = bool(body.get("stream"))
+        streaming = surface.streams and bool(body.get("stream"))
         routing = config.routing
 
         min_depth = 1 if explicit else surface.min_affinity_depth
@@ -509,6 +545,8 @@ class Router:
         if not isinstance(requested, str) or not requested:
             return self._refuse(surface, request, 400, "'model' is required", surfaces.BAD_REQUEST)
         model = self.resolve_model(requested)
+        if wrong := self._wrong_surface(self.config, surface, model):
+            return self._refuse(surface, request, 404, wrong, surfaces.MODEL_NOT_FOUND)
 
         states = [self.scheduler.backends.get(b.name) for b in self.config.backends_for(model)]
         candidates = [s for s in states if s is not None and s.healthy]
@@ -941,7 +979,9 @@ class Router:
     async def models(self, request: Request) -> JSONResponse:
         now = int(time.time())
         data = []
-        for model in self.config.all_models:
+        # Chat models only. Clients that pick a model from this list would pick a
+        # decision model as readily as any other, and then fail on every turn.
+        for model in self.config.chat_models:
             meta = self.config.models.get(model)
             entry: dict[str, Any] = {
                 "id": model,
@@ -1157,6 +1197,9 @@ def create_app(
             # Matches on path, so /v1/messages?beta=true lands here too.
             Route("/v1/messages", router.messages, methods=["POST"]),
             Route("/v1/messages/count_tokens", router.count_tokens, methods=["POST"]),
+            Route("/v1/systemone", router.systemone, methods=["POST"]),
+            Route("/v1/systemone/permute", router.systemone_permute, methods=["POST"]),
+            Route("/v1/systemone/separate", router.systemone_separate, methods=["POST"]),
             Route("/v1/models", router.models, methods=["GET"]),
             # Claude Code's connection-warming probe. Answering it keeps the log
             # clean; it is best-effort and safe to reject, but cheap to serve.

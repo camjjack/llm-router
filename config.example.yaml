@@ -178,6 +178,18 @@ backends:
   #   capacity: 4
   #   models: [GLM-5.3-Flash-EXL3]
 
+  # --- kev (decision models, served at /v1/systemone) -----------------------
+  # Batches whatever arrives together and 503s past KEV_MAX_PENDING_ADMISSIONS
+  # (64 by default): set capacity to that. kev has no /health, so its /v1/models
+  # is probed instead. Its models are kept out of /v1/models and /connect, and a
+  # model may not be listed by both a kev backend and a chat backend.
+  # - name: kev-1
+  #   url: http://10.0.0.70:8009
+  #   kind: kev
+  #   capacity: 64
+  #   models: [kev-latest]
+  #   # api_key: "${KEV_API_KEY}"
+
   # --- LM Studio ------------------------------------------------------------
   # capacity must match the parallel-request setting in LM Studio's server UI.
   # LM Studio has no /health, so the router uses /api/v0/models for liveness.

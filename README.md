@@ -11,13 +11,15 @@ A load-balancing proxy for local LLM backends that does two things ordinary rout
 Speaks both the **OpenAI chat-completions** API and the **Anthropic Messages** API, so opencode and
 Claude Code can point at the same router. Routes to **ninfer-windows**, **llama.cpp**, **vLLM**,
 **SGLang**, **LM Studio** and **TensorFold** backends, including a mix of engines serving the same
-model.
+model. It also serves Jev-style **decision models** at `/v1/systemone`, from **kev** backends — see
+[decision models](#decision-models-kev).
 
 | Endpoint | For |
 |---|---|
 | `POST /v1/chat/completions` | opencode, Oh My Pi, aider, Cline, Continue, Zed |
 | `POST /v1/messages` | Claude Code (also `?beta=true`) |
 | `POST /v1/messages/count_tokens` | Claude Code token accounting |
+| `POST /v1/systemone` (also `/permute`, `/separate`) | typed decisions from a decision model — see [decision models](#decision-models-kev) |
 | `GET /v1/models`, `GET /health`, `GET /stats` | discovery, liveness, telemetry |
 | `GET /dashboard`, `GET /sessions` | who is using it, and what is stuck — see [the web dashboard](#sessions-and-users-the-web-dashboard) |
 | `GET /connect`, `GET /clients/<name>` | ready-made configs for opencode, Claude Code, Qwen Code, Zed, Oh My Pi and Continue — see [connecting coding agents](#connecting-coding-agents) |
@@ -31,9 +33,10 @@ model.
 | `lmstudio` | `/api/v0/models` ‡ | none | `/api/v0/models` `loaded_context_length` | parallel-requests setting |
 | `tensorfold` | `/health` | `/health` `requests_running`, `/v1/load` (prefill) | `/tokenize` `max_model_len` § | `--parallel` |
 | `openai` | `/health` | none | `/v1/models` | whatever the endpoint allows |
+| `kev` | `/v1/models` ‡ | none | not used | `KEV_MAX_PENDING_ADMISSIONS` |
 
 † needs `--enable-server-load-tracking`; absent is handled gracefully.
-‡ LM Studio has no `/health` endpoint, so its model list stands in.
+‡ LM Studio and kev have no `/health` endpoint, so their model lists stand in.
 § `/tokenize` is added by some deployments, not TensorFold itself; without it, set `context_length`.
 
 ## Why not least-busy routing
@@ -630,6 +633,46 @@ sends nothing while it reads a prompt, after a first empty chunk, and the router
 much over half a million tokens need that raised. A request that fails after its stream has begun is
 reported as an error event inside the stream; the router passes it on and counts the request as an
 error, as it does for any backend that does this.
+
+## Decision models (kev)
+
+A decision model answers typed questions about a `state` (yes or no, pick one of these options,
+score this on a scale) with a probability for each answer, and writes no text. The API is
+`POST /v1/systemone`, after TypeSafe's Jev; [kev](https://github.com/jaredpalmer/kev) is an open
+family of models that serves it. Point decision clients at the router's `/v1/systemone` and it
+queues, gates and balances them across kev hosts as it does chat.
+
+```yaml
+  - name: kev-1
+    url: http://10.0.0.70:8009   # python -m kev.serve --run jaredpalmer/kev-4b --host 0.0.0.0 --port 8009
+    kind: kev
+    capacity: 64                 # KEV_MAX_PENDING_ADMISSIONS (64 unless you set it)
+    models: [kev-latest]         # the name your clients send
+    # api_key: "${KEV_API_KEY}"  # if the server was started with KEV_API_KEY
+```
+
+- **Capacity.** kev batches whatever arrives together, so don't gate it low. It admits
+  `KEV_MAX_PENDING_ADMISSIONS` requests at once (64 by default) and answers 503 past that; set
+  `capacity` to the same number and the overflow waits in the router, where it can go to another kev
+  host, rather than failing. A 503 that gets through anyway is retried on another host.
+- **The model name.** The router sends the configured name upstream, as for any backend. kev's own
+  examples use `kev-latest`; if you list the model under another name, set `upstream_model` to what
+  the server expects.
+- **Kept apart from chat.** A model is a decision model or a chat model, never both: the config is
+  refused if a kev backend and a chat backend list the same name. A decision model sent to
+  `/v1/chat/completions` or `/v1/messages` is refused with a 404 saying where to send it, as is a chat
+  model sent to `/v1/systemone`. Decision models are left out of `/v1/models` and every client config
+  at `/connect`, so a coding agent never picks one, and `clients.roles` can't name one.
+- **Liveness.** kev has no `/health`, so its `/v1/models` stands in. No context window is discovered
+  or advertised: kev takes up to 65,536 tokens of state, and refuses more with a 422.
+- **No affinity, no streaming.** kev documents no prefix cache, so requests aren't pinned to a host
+  unless the client sends a session header. Nothing streams; a `"stream": true` in the body is
+  passed through and the answer comes back whole.
+- **What the dashboard shows.** `input_tokens` from each answer's `usage` is counted as prompt
+  tokens, and the time to an answer as its TTFT. There is no output, so no tokens per second.
+
+kev's errors (422 for a malformed request or too long a state, 413 for too big a body) are relayed
+as kev sent them. The router's own refusals use the OpenAI error shape.
 
 ## Reading the terminal dashboard
 
