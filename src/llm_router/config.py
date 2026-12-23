@@ -15,15 +15,22 @@ from .tracking import DEFAULT_USER_HEADERS
 
 # Backend engines we know how to probe. They differ in where they publish context
 # length and load, and in whether they want to be saturated -- see BackendConfig.
-KINDS = ("ninfer", "llamacpp", "vllm", "sglang", "lmstudio", "tensorfold", "openai")
+KINDS = ("ninfer", "llamacpp", "vllm", "sglang", "lmstudio", "tensorfold", "openai", "kev")
+
+# Engines that serve decision models: typed answers with probabilities over
+# /v1/systemone, never chat. Their models are served at /v1/systemone only, and
+# chat backends' models never are.
+DECISION_KINDS = ("kev",)
 
 # ninfer caps --max-concurrency at 8, llama.cpp slots are bounded by -np, LM Studio
 # by its parallel-requests setting. vLLM's --max-num-seqs defaults to 256, and
 # SGLang's --max-running-requests is sized from its memory, so both are allowed a
-# much higher ceiling.
+# much higher ceiling. kev batches whatever arrives together, and admits as many
+# as KEV_MAX_PENDING_ADMISSIONS (64 by default, but raisable) before it 503s.
 SANE_CAPACITY_LIMIT = 64
 VLLM_CAPACITY_LIMIT = 1024
 CONTINUOUS_BATCHING = ("vllm", "sglang")
+HIGH_CAPACITY_KINDS = (*CONTINUOUS_BATCHING, "kev")
 
 
 class ConfigError(ValueError):
@@ -56,12 +63,20 @@ class BackendConfig:
 
     @property
     def probe_path(self) -> str:
-        """Liveness endpoint. LM Studio has no /health, so its model list stands in."""
+        """Liveness endpoint. LM Studio and kev have no /health, so their model
+        lists stand in."""
         if self.health_path:
             return self.health_path
         if self.kind == "lmstudio":
             return "/api/v0/models"
+        if self.kind == "kev":
+            return "/v1/models"
         return "/health"
+
+    @property
+    def decides(self) -> bool:
+        """True for a decision-model backend, served at /v1/systemone only."""
+        return self.kind in DECISION_KINDS
 
     @property
     def load_path(self) -> str | None:
@@ -249,6 +264,21 @@ class Config:
     def all_models(self) -> tuple[str, ...]:
         return all_model_names(self.backends)
 
+    @property
+    def chat_models(self) -> tuple[str, ...]:
+        """Models for chat clients: everything but the decision models."""
+        return all_model_names(tuple(b for b in self.backends if not b.decides))
+
+    @property
+    def decision_models(self) -> tuple[str, ...]:
+        """Models served at /v1/systemone."""
+        return all_model_names(tuple(b for b in self.backends if b.decides))
+
+    def decides(self, model: str) -> bool:
+        """Whether a model is a decision model. parse_config makes sure a model
+        never has both kinds of backend, so any one of them answers for all."""
+        return any(b.decides for b in self.backends_for(model))
+
 
 def all_model_names(backends: tuple[BackendConfig, ...]) -> tuple[str, ...]:
     seen: dict[str, None] = {}
@@ -308,13 +338,13 @@ def _parse_backend(raw: Any, index: int) -> BackendConfig:
     if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
         raise ConfigError(f"backend '{name}': capacity must be an integer >= 1")
     kind_hint = str(raw.get("kind", "ninfer"))
-    limit = VLLM_CAPACITY_LIMIT if kind_hint in CONTINUOUS_BATCHING else SANE_CAPACITY_LIMIT
+    limit = VLLM_CAPACITY_LIMIT if kind_hint in HIGH_CAPACITY_KINDS else SANE_CAPACITY_LIMIT
     if capacity > limit:
         raise ConfigError(
             f"backend '{name}': capacity {capacity} exceeds {limit}; this should match "
             "the host's --max-concurrency (ninfer), -np (llama.cpp), --max-num-seqs "
-            "(vLLM), --max-running-requests (SGLang), or parallel-request setting "
-            "(LM Studio)"
+            "(vLLM), --max-running-requests (SGLang), KEV_MAX_PENDING_ADMISSIONS "
+            "(kev), or parallel-request setting (LM Studio)"
         )
 
     models = raw["models"]
@@ -494,7 +524,7 @@ def _parse_roles(clients: ClientsConfig, served: set[str]) -> dict[str, RoleConf
             raise ConfigError(f"{where}.model must be a model id")
         if model not in served:
             raise ConfigError(
-                f"{where} '{model}' is not served by any backend "
+                f"{where} '{model}' is not a chat model any backend serves "
                 f"(known: {', '.join(sorted(served))})"
             )
         if effort is not None and (not isinstance(effort, str) or not effort):
@@ -537,6 +567,17 @@ def parse_config(text: str) -> Config:
     if dupes:
         raise ConfigError(f"duplicate backend name(s): {', '.join(sorted(dupes))}")
 
+    # A model is either a decision model or a chat model. Served by both kinds of
+    # backend, a request for it could land on one that can't answer it.
+    decision = set(all_model_names(tuple(b for b in backends if b.decides)))
+    chat = set(all_model_names(tuple(b for b in backends if not b.decides)))
+    if both := sorted(decision & chat):
+        raise ConfigError(
+            f"model(s) {', '.join(both)} served by both a decision backend "
+            f"({', '.join(DECISION_KINDS)}) and a chat backend; give the decision "
+            "model its own name"
+        )
+
     listen = raw.get("listen") or {}
     if not isinstance(listen, dict):
         raise ConfigError("'listen' must be a mapping with host/port")
@@ -561,7 +602,8 @@ def parse_config(text: str) -> Config:
         timeouts=_section(raw, "timeouts", TimeoutConfig),
         tracking=_parse_tracking(raw),
         models=_parse_models(raw, known),
-        clients=_parse_clients(raw, known),
+        # Client configs set up chat clients, so roles name only chat models.
+        clients=_parse_clients(raw, chat),
         host=str(listen.get("host", "0.0.0.0")),
         port=int(listen.get("port", 8080)),
         log_file=(str(raw["log_file"]) if raw.get("log_file") else None),

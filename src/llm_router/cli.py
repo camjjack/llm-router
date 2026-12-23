@@ -134,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         print(f"config OK: {len(config.backends)} backend(s), "
-              f"models: {', '.join(config.all_models)}")
+              f"models: {', '.join(config.chat_models) or 'none'}")
+        if config.decision_models:
+            print(f"decision models (/v1/systemone): {', '.join(config.decision_models)}")
         for backend in config.backends:
             print(f"  {backend.name:<16} {backend.url:<32} "
                   f"capacity={backend.capacity} models={','.join(backend.models)}")

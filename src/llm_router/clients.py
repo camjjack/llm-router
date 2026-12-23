@@ -172,7 +172,13 @@ def build_setup(router: Router, request: Request, user: str | None = None) -> Se
     """`user` overrides the ?user= query parameter, for URLs that carry it in the path."""
     config = router.config
     clients = config.clients
-    served = list(config.all_models)
+    # Chat clients only: a decision model can't hold a conversation.
+    served = list(config.chat_models)
+    if not served:
+        raise BadRequest(
+            "this router serves no chat models, only decision models "
+            f"({', '.join(config.decision_models)}) at /v1/systemone"
+        )
     warnings: list[str] = []
 
     models: list[Model] = []

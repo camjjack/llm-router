@@ -352,6 +352,10 @@ class BackendClients:
         """
         if backend.context_length is not None:
             return backend.context_length  # explicit config always wins
+        if backend.kind == "kev":
+            # Its /v1/models holds model cards and no window, and no chat client
+            # is told one for a decision model. Asking would cost a request a probe.
+            return None
         timeout = timeout if timeout is not None else self.config.health.timeout_s
 
         if backend.kind == "lmstudio":

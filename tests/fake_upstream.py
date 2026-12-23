@@ -109,6 +109,9 @@ class FakeUpstream:
     # max_running_requests (per rank; default max_concurrency).
     dp_ranks: int = 1
     max_running: int | None = None
+    # kev only: how often /v1/models was asked for, liveness and anything else.
+    models_requests: int = 0
+    paths_log: list[str] = field(default_factory=list)
 
     _port: int = 0
     _server: uvicorn.Server | None = None
@@ -135,6 +138,9 @@ class FakeUpstream:
                 Route("/v1/chat/completions", self._chat, methods=["POST"]),
                 Route("/v1/messages", self._messages, methods=["POST"]),
                 Route("/v1/messages/count_tokens", self._count_tokens, methods=["POST"]),
+                Route("/v1/systemone", self._systemone, methods=["POST"]),
+                Route("/v1/systemone/permute", self._systemone, methods=["POST"]),
+                Route("/v1/systemone/separate", self._systemone, methods=["POST"]),
             ]
         )
 
@@ -164,8 +170,8 @@ class FakeUpstream:
     # --------------------------------------------------------------- endpoints
 
     async def _health(self, request: Request) -> JSONResponse:
-        if self.kind == "lmstudio":
-            # LM Studio genuinely has no /health endpoint.
+        if self.kind in ("lmstudio", "kev"):
+            # Neither LM Studio nor kev has a /health endpoint.
             return JSONResponse({"error": "not found"}, status_code=404)
         if not self.healthy:
             return JSONResponse({"status": "unavailable"}, status_code=503)
@@ -260,6 +266,15 @@ class FakeUpstream:
         return JSONResponse({"object": "list", "data": [entry]})
 
     async def _models(self, request: Request) -> JSONResponse:
+        if self.kind == "kev":
+            self.models_requests += 1
+            if not self.healthy:
+                return JSONResponse({"detail": "unavailable"}, status_code=503)
+            # Model cards and the loaded checkpoint; no context window.
+            return JSONResponse({"object": "list", "data": [{
+                "id": self.model, "object": "model", "name": "Kev-4B",
+                "description": "decision model", "release_date": "2026-11-01",
+            }], "backend": "torch", "precision": "bf16"})
         entry: dict = {
             "id": self.model,
             "object": "model",
@@ -511,3 +526,48 @@ class FakeUpstream:
             }
             yield f"data: {json.dumps(final)}\n\n".encode()
             yield b"data: [DONE]\n\n"
+
+    async def _systemone(self, request: Request) -> JSONResponse:
+        """kev's typed decisions: a probability for every option of every question.
+
+        Past max_concurrency + max_pending it 503s, as kev does when
+        KEV_MAX_PENDING_ADMISSIONS is used up.
+        """
+        body = await request.json()
+        self.header_log.append({k.lower(): v for k, v in request.headers.items()})
+        self.body_log.append(body)
+        self.paths_log.append(request.url.path)
+        if self.kind != "kev":
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if self.fail_with is not None:
+            return JSONResponse({"detail": "forced failure"}, status_code=self.fail_with)
+        questions = body.get("questions")
+        if not isinstance(questions, dict) or not questions:
+            return JSONResponse({"detail": "questions must be a non-empty map"}, status_code=422)
+        if self.outstanding >= self.max_concurrency + self.max_pending:
+            self.overload_responses += 1
+            return JSONResponse({"detail": "too many pending admissions"}, status_code=503)
+
+        self.outstanding += 1
+        self.total_requests += 1
+        answers = {}
+        for key, question in questions.items():
+            kind = question.get("type") if isinstance(question, dict) else None
+            if kind == "noul":
+                answers[key] = {"type": "noul", "noul": 0.75}
+            else:
+                options = list((question or {}).get("criteria") or ["a", "b"])
+                share = 1 / len(options)
+                answers[key] = {
+                    "type": kind or "choice", "choice": options[0], "confidence": 0.5,
+                    "probabilities": {str(o): share for o in options},
+                }
+        state_tokens = len(json.dumps(body.get("state"))) // 4 + 1
+        async with self._slot():
+            await asyncio.sleep(self.latency_s)
+            return JSONResponse(
+                {"model": body.get("model"), "answers": answers,
+                 "usage": {"input_tokens": state_tokens, "output_tokens": 0},
+                 "latency_ms": round(self.latency_s * 1000)},
+                headers={"x-typesafe-request-id": "req_fake"},
+            )
